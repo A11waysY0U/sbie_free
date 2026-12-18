@@ -16,6 +16,8 @@ SandBoxie Unlocker:
 4. Re-signs the Sandboxie executable signature (`.sig`) so the patched driver accepts the generated certificate.
 5. Removes the temporary driver service when the operation finishes.
 
+Sandboxie 1.18.7 and newer declare the driver's `KphpTrustedPublicKey` as `const`, so the compiler places it in the read-only `.rdata` section instead of the writable `.data` section. The tool locates the ECC P-256 public key blob (`ECS1` header) in any readable section. For a read-only section it temporarily sets the write bit of the page's PTE (resolving the kernel PTE base through `ntoskrnl`'s `MmPteBase` variable, with a fallback to the classic fixed base), writes the key, and restores the PTE; directories using the older `.data` layout are still written directly.
+
 > **Research and educational use only.** The driver patch exists only in memory and disappears after a reboot. Modifying Windows security settings or loading a vulnerable kernel driver can destabilize the system and may cause a blue screen. Use this utility only on a test machine whose data you can afford to lose.
 
 ## Safety checks
@@ -123,6 +125,7 @@ Keep `key.hex` and `sbie_key_backup.bin` private and retain them until all chang
 
 - **Driver load failure:** Check whether memory integrity, vulnerable-driver blocking, or another kernel-protection feature is enabled. Review the warning shown by the application.
 - **Blue-screen risk:** Do not run the utility while Kaspersky, 360, Huorong, or other low-level security software is active.
+- **Public key not found / patch skipped:** Make sure `SbieDrv.sys` is running and that you use the x64 build matching the installed Sandboxie-Plus. The log lists every PE section and the section in which the `ECS1` key blob was found (`.rdata` for 1.18.7+).
 - **No UAC prompt:** Launch the executable from Explorer or use an elevated terminal, and verify that your user is allowed to elevate.
 - **Build failure:** Confirm that the x64 MSVC environment is initialized and that the Windows SDK is installed.
 

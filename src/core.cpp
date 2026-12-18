@@ -1,4 +1,4 @@
-﻿// core.cpp — SandBoxie Unlocker 核心逻辑实现
+// core.cpp — SandBoxie Unlocker 核心逻辑实现
 // ========================================================================
 // 证书生成 / 驱动服务管理 / SbieDrv.sys 公钥补丁 / .sig 重签 / 还原。
 // 所有日志经 sbu::Log（回调）输出 UTF-8 单行文本，与 UI 解耦。
@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <fstream>
 #include <stdexcept>
+#include <map>
+#include <cstdint>
 
 #include "rtcore.h"
 
@@ -245,98 +247,408 @@ static uint64_t GetDriverBase(const char* name)
     return 0;
 }
 
-static bool GetImageSize(const rtcore::RTCore& drv, uint64_t baseVa, uint64_t& size)
+// ---------------- PE 映像解析（SbieDrv / ntoskrnl） ----------------
+struct PeSectionInfo {
+    char     name[9] = { 0 };
+    uint32_t rva = 0;
+    uint32_t vsize = 0;
+    uint32_t chars = 0;
+
+    bool readable()   const { return (chars & IMAGE_SCN_MEM_READ) != 0; }
+    bool writable()   const { return (chars & IMAGE_SCN_MEM_WRITE) != 0; }
+    bool executable() const { return (chars & IMAGE_SCN_MEM_EXECUTE) != 0; }
+};
+
+struct PeImageInfo {
+    uint32_t sizeOfImage = 0;
+    std::vector<PeSectionInfo> sections;
+
+    const PeSectionInfo* findSection(uint64_t rva) const {
+        for (const auto& s : sections) {
+            if (rva >= s.rva && rva < (uint64_t)s.rva + s.vsize) return &s;
+        }
+        return nullptr;
+    }
+};
+
+// 从内存中的 PE 映像读取段表（不依赖固定大小的 PE 头缓冲区，ntoskrnl 段数较多）
+static bool ReadPeImageInfo(const rtcore::RTCore& drv, uint64_t baseVa, PeImageInfo& out, bool logSections)
 {
-    BYTE hdr[0x400];
-    try { drv.read_va(baseVa, hdr, sizeof(hdr)); } catch (...) { return false; }
-    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)hdr;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(hdr + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-    size = nt->OptionalHeader.SizeOfImage;
-    return true;
+    out.sections.clear();
+    out.sizeOfImage = 0;
+
+    IMAGE_DOS_HEADER dos = { 0 };
+    try { drv.read_va(baseVa, &dos, sizeof(dos)); }
+    catch (const std::exception& e) { Log("    [!] read_va(PE头) 失败: %s", e.what()); return false; }
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE) {
+        Log("    [!] MZ 签名不匹配: e_magic=0x%04X (期望 0x5A4D)", dos.e_magic);
+        return false;
+    }
+    if (dos.e_lfanew <= 0 || dos.e_lfanew > 0x2000) {
+        Log("    [!] 无效的 e_lfanew: 0x%08X", dos.e_lfanew);
+        return false;
+    }
+
+    BYTE ntHdr[4 + sizeof(IMAGE_FILE_HEADER) + sizeof(WORD)] = { 0 };
+    try { drv.read_va(baseVa + dos.e_lfanew, ntHdr, sizeof(ntHdr)); }
+    catch (const std::exception& e) { Log("    [!] read_va(NT头) 失败: %s", e.what()); return false; }
+
+    DWORD sig = 0; memcpy(&sig, ntHdr, 4);
+    if (sig != IMAGE_NT_SIGNATURE) {
+        Log("    [!] PE 签名不匹配: e_lfanew=0x%08X, Sig=0x%08X", dos.e_lfanew, sig);
+        return false;
+    }
+    IMAGE_FILE_HEADER fh; memcpy(&fh, ntHdr + 4, sizeof(fh));
+    WORD optMagic = 0; memcpy(&optMagic, ntHdr + 4 + sizeof(IMAGE_FILE_HEADER), sizeof(optMagic));
+    if (optMagic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        Log("    [!] 不是 PE32+ 映像 (magic=0x%04X)", optMagic);
+        return false;
+    }
+    if (fh.NumberOfSections == 0 || fh.NumberOfSections > 96) {
+        Log("    [!] 段表数量异常: %u", fh.NumberOfSections);
+        return false;
+    }
+
+    uint64_t optOff = baseVa + dos.e_lfanew + 4 + sizeof(IMAGE_FILE_HEADER);
+    DWORD sizeOfImage = 0;
+    try { drv.read_va(optOff + 56, &sizeOfImage, sizeof(sizeOfImage)); } // PE32+ OptionalHeader.SizeOfImage
+    catch (const std::exception& e) { Log("    [!] 读取 SizeOfImage 失败: %s", e.what()); return false; }
+    out.sizeOfImage = sizeOfImage;
+
+    if (logSections) Log("    段表 (%u 个):", (unsigned)fh.NumberOfSections);
+
+    uint64_t secTabOff = optOff + fh.SizeOfOptionalHeader;
+    for (WORD i = 0; i < fh.NumberOfSections; i++) {
+        IMAGE_SECTION_HEADER sh;
+        try { drv.read_va(secTabOff + (uint64_t)i * sizeof(sh), &sh, sizeof(sh)); }
+        catch (const std::exception& e) { Log("    [!] 读取段表[%u]失败: %s", i, e.what()); return false; }
+        PeSectionInfo si;
+        memcpy(si.name, sh.Name, 8);
+        si.rva = sh.VirtualAddress;
+        si.vsize = sh.Misc.VirtualSize ? sh.Misc.VirtualSize : sh.SizeOfRawData;
+        si.chars = sh.Characteristics;
+        out.sections.push_back(si);
+        if (logSections) {
+            Log("      [%u] %-8s VA=+0x%05X VSize=0x%05X Chars=0x%08X%s",
+                i, si.name, si.rva, si.vsize, si.chars,
+                si.writable() ? " (可写)" : (si.readable() ? " (只读)" : ""));
+        }
+    }
+    return !out.sections.empty() && out.sizeOfImage != 0;
 }
 
-static bool GetSectionRange(const rtcore::RTCore& drv, uint64_t baseVa,
-                            const char* secName, uint64_t& secVa, uint64_t& secSize,
-                            DWORD& secChars)
+// ---------------- ECC P-256 公钥特征识别 ----------------
+// BCRYPT_ECCPUBLIC_BLOB (P-256): "ECS1" | cbKey=0x20 | X[32] | Y[32]，共 72 字节
+static bool IsP256Coordinate(const BYTE* c)
 {
-    BYTE hdr[0x400];
-    try { drv.read_va(baseVa, hdr, sizeof(hdr)); }
-    catch (const std::exception& e) { Log("    [!] read_va(PE头) 失败: %s", e.what()); return false; }
-    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)hdr;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
-        Log("    [!] MZ 签名不匹配: e_magic=0x%04X (期望 0x5A4D)", dos->e_magic);
-        return false;
+    static const BYTE kP[32] = {
+        0xFF,0xFF,0xFF,0xFF,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF
+    };
+    bool nonzero = false;
+    for (int i = 0; i < 32; i++) if (c[i] != 0) { nonzero = true; break; }
+    if (!nonzero) return false;
+    for (int i = 0; i < 32; i++) {
+        if (c[i] < kP[i]) return true;
+        if (c[i] > kP[i]) return false;
     }
-    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(hdr + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) {
-        Log("    [!] PE 签名不匹配: e_lfanew=0x%08X, Sig=0x%08X", dos->e_lfanew, nt->Signature);
-        return false;
-    }
+    return false; // 等于 p 不合法
+}
 
-    WORD numSections = nt->FileHeader.NumberOfSections;
-    DWORD optHdrSize = nt->FileHeader.SizeOfOptionalHeader;
-    IMAGE_SECTION_HEADER* sec = (IMAGE_SECTION_HEADER*)(hdr + dos->e_lfanew + 4 + 20 + optHdrSize);
+static bool IsValidEccPublicBlob(const BYTE* b, size_t len)
+{
+    if (len < 72) return false;
+    uint32_t magic = 0, cbKey = 0;
+    memcpy(&magic, b, 4);
+    memcpy(&cbKey, b + 4, 4);
+    if (magic != 0x31534345u || cbKey != 0x20u) return false;
+    return IsP256Coordinate(b + 8) && IsP256Coordinate(b + 40);
+}
 
-    Log("    段表 (%d 个):", numSections);
-
-    for (WORD i = 0; i < numSections; i++) {
-        char name[9] = { 0 };
-        memcpy(name, sec[i].Name, 8);
-        Log("      [%d] %-8s VA=+0x%05X VSize=0x%05X Chars=0x%08X",
-            i, name, sec[i].VirtualAddress, sec[i].Misc.VirtualSize, sec[i].Characteristics);
-        if (_stricmp(name, secName) == 0) {
-            secVa = baseVa + sec[i].VirtualAddress;
-            secSize = sec[i].Misc.VirtualSize;
-            secChars = sec[i].Characteristics;
+static bool FindBlobOffsetInBuffer(const BYTE* buf, size_t len, size_t& outOff)
+{
+    if (len < 72) return false;
+    for (size_t i = 0; i + 72 <= len; i++) {
+        if (buf[i] == 0x45 && buf[i + 1] == 0x43 && buf[i + 2] == 0x53 && buf[i + 3] == 0x31 &&
+            IsValidEccPublicBlob(buf + i, len - i)) {
+            outOff = i;
             return true;
         }
     }
     return false;
 }
 
-static bool ScanSectionForSig(const rtcore::RTCore& drv, uint64_t secVa, uint64_t secSize,
-                              uint64_t& outVa)
+// 扫描所有可读段（包括只读的 .rdata）：新版 Sandboxie 将公钥放进了 .rdata
+static bool FindPublicKeyInImage(const rtcore::RTCore& drv, uint64_t baseVa, const PeImageInfo& img,
+                                 uint64_t& keyVa, PeSectionInfo& keySec)
 {
-    uint64_t end = secVa + secSize;
-    for (uint64_t va = secVa; va + 4 <= end; va += 4) {
-        uint32_t v;
-        try { v = drv.read_u32(va); } catch (...) { continue; }
-        if (v == 0x31534345) {  // "ECS1" little-endian
-            outVa = va;
-            return true;
-        }
+    for (const auto& s : img.sections) {
+        if (!s.readable() || s.vsize < 72) continue;
+        if (s.vsize > 64u * 1024u * 1024u) continue; // 防御异常的段大小
+
+        std::vector<BYTE> buf(s.vsize);
+        try { drv.read_va(baseVa + s.rva, buf.data(), buf.size()); }
+        catch (const std::exception& e) { Log("    [!] 读取段 %s 失败: %s", s.name, e.what()); continue; }
+
+        size_t off = 0;
+        if (!FindBlobOffsetInBuffer(buf.data(), buf.size(), off)) continue;
+
+        keyVa = baseVa + s.rva + off;
+        keySec = s;
+        Log("[+]     在段 %-8s 找到 ECS1 公钥 (RVA=0x%X, VA=0x%llX, 段属性=0x%08X%s)",
+            s.name, s.rva + (uint32_t)off, (unsigned long long)keyVa, s.chars,
+            s.writable() ? ", 可写" : ", 只读");
+        return true;
     }
     return false;
 }
 
-// 扫描所有可写段查找 ECS1 特征（.data 段不存在时的回退方案）
-static bool ScanAllWritableSections(const rtcore::RTCore& drv, uint64_t baseVa, uint64_t& outVa)
+// ---------------- 定位内核 PTE 基址变量（MmPteBase） ----------------
+// Windows x64 通过一块自映射区域访问页表：PTE_VA = MmPteBase + ((VA >> 9) & mask)。
+// 旧内核该基址固定为 0xFFFFF68000000000；1709+ 内核将基址存于 ntoskrnl 的全局变量中
+// （随 KASLR 随机化），代码中以 `mov r64,[rip+MmPteBase]` 引用。这里通过特征扫描找到该变量，
+// 再读取其运行时值，避免写死常量。
+struct PteBaseCandidate {
+    uint64_t varRva = 0;
+    uint64_t mask = 0;
+    int      hits = 0;
+};
+
+// 在代码缓冲区中寻找内联的 MiGetPteAddress 序列：
+//   mov  reg, [rip+MmPteBase]
+//   shr  reg2, 9
+//   movabs reg3, 0x7FFFFFFFF8 (或 0x7FFFFFFFFFF8)
+//   and  reg2, reg3
+//   add  reg2, reg
+//   ... 随后再次 mov reg, [rip+MmPteBase]
+static void ScanCodeBufferForPteBaseRefs(uint32_t secRva, const BYTE* buf, size_t n,
+                                         const PeImageInfo& img,
+                                         std::map<uint64_t, PteBaseCandidate>& tally)
 {
-    BYTE hdr[0x400];
-    try { drv.read_va(baseVa, hdr, sizeof(hdr)); }
-    catch (const std::exception& e) { Log("    [!] read_va(PE头) 失败: %s", e.what()); return false; }
-    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)hdr;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(hdr + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    for (size_t i = 0; i + 7 <= n; i++) {
+        if ((buf[i] & 0xF8) != 0x48 || buf[i + 1] != 0x8B || (buf[i + 2] & 0xC7) != 0x05) continue;
+        int32_t disp = 0; memcpy(&disp, buf + i + 3, 4);
+        int64_t target = (int64_t)secRva + (int64_t)i + 7 + disp;
+        if (target < 0 || target >= (int64_t)img.sizeOfImage) continue;
+        const PeSectionInfo* ts = img.findSection((uint64_t)target);
+        // MmPteBase 是运行时可写全局变量，位于 .data / ALMOSTRO / INITDATA 等可写初始化段，
+        // 不可能位于 const 的 .rdata 段；这一条同时可过滤掉代码字节巧合形成的伪候选。
+        if (!ts || ts->executable() || !ts->readable() || !ts->writable()) continue;
 
-    WORD numSections = nt->FileHeader.NumberOfSections;
-    DWORD optHdrSize = nt->FileHeader.SizeOfOptionalHeader;
-    IMAGE_SECTION_HEADER* sec = (IMAGE_SECTION_HEADER*)(hdr + dos->e_lfanew + 4 + 20 + optHdrSize);
+        size_t end = (std::min)(n, i + 0xC0);
+        bool hasShr9 = false, hasMask = false, hasSecond = false;
+        uint64_t maskVal = 0;
 
-    for (WORD i = 0; i < numSections; i++) {
-        if (!(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
-        if (sec[i].Misc.VirtualSize == 0) continue;
-        char name[9] = { 0 };
-        memcpy(name, sec[i].Name, 8);
-        uint64_t sva = baseVa + sec[i].VirtualAddress;
-        uint64_t ssz = sec[i].Misc.VirtualSize;
-        Log("[.]     尝试扫描可写段 %-8s VA=0x%llX 大小=0x%llX", name, (unsigned long long)sva, (unsigned long long)ssz);
-        if (ScanSectionForSig(drv, sva, ssz, outVa)) return true;
+        for (size_t j = i + 4; j + 10 <= end; j++) {
+            // shr r64, 9 : REX.W C1 /5 09
+            if ((buf[j] & 0xF8) == 0x48 && buf[j + 1] == 0xC1 &&
+                (buf[j + 2] & 0xF8) == 0xE8 && buf[j + 3] == 0x09) {
+                hasShr9 = true;
+            }
+            // movabs r64, imm64 : REX.W B8+rd
+            if ((buf[j] & 0xF8) == 0x48 && (buf[j + 1] & 0xF8) == 0xB8) {
+                uint64_t imm = 0; memcpy(&imm, buf + j + 2, 8);
+                if (imm == 0x7FFFFFFFF8ULL || imm == 0x7FFFFFFFFFF8ULL) {
+                    hasMask = true; maskVal = imm;
+                }
+            }
+        }
+        if (!hasShr9 || !hasMask) continue;
+
+        for (size_t j = i + 7; j + 7 <= end; j++) {
+            if ((buf[j] & 0xF8) == 0x48 && buf[j + 1] == 0x8B && (buf[j + 2] & 0xC7) == 0x05) {
+                int32_t d2 = 0; memcpy(&d2, buf + j + 3, 4);
+                int64_t t2 = (int64_t)secRva + (int64_t)j + 7 + d2;
+                if (t2 == target) { hasSecond = true; break; }
+            }
+        }
+        if (!hasSecond) continue;
+
+        PteBaseCandidate& c = tally[(uint64_t)target];
+        c.varRva = (uint64_t)target;
+        c.mask = maskVal;
+        c.hits++;
+    }
+}
+
+static bool DiscoverPteBase(const rtcore::RTCore& drv, uint64_t kernelBase, const PeImageInfo& kimg,
+                            uint64_t& pteBase, uint64_t& pteMask)
+{
+    std::map<uint64_t, PteBaseCandidate> tally;
+
+    auto pickCandidate = [&](uint64_t& outBase, uint64_t& outMask) -> bool {
+        std::vector<PteBaseCandidate> v;
+        for (const auto& kv : tally) v.push_back(kv.second);
+        std::sort(v.begin(), v.end(), [](const PteBaseCandidate& a, const PteBaseCandidate& b) {
+            return a.hits > b.hits;
+        });
+        for (const auto& c : v) {
+            const PeSectionInfo* ts = kimg.findSection(c.varRva);
+            if (!ts || !ts->readable() || !ts->writable()) continue;
+            uint64_t val = 0;
+            try { drv.read_va(kernelBase + c.varRva, &val, 8); }
+            catch (...) { continue; }
+            // MmPteBase 应是指向内核地址空间、页对齐的指针
+            if (val < 0xFFFF800000000000ULL || val > 0xFFFFFFFFFFFF0000ULL || (val & 0xFFF) != 0)
+                continue;
+            outBase = val; outMask = c.mask;
+            Log("[+]     已定位 PTE 基址变量: ntoskrnl+0x%llX (命中 %d 次, mask=0x%llX) -> 运行时值 0x%llX",
+                (unsigned long long)c.varRva, c.hits, (unsigned long long)c.mask, (unsigned long long)val);
+            return true;
+        }
+        return false;
+    };
+
+    // 先扫描 .text（MmPteBase 引用在该段中）；找不到再扫其余可执行段
+    std::vector<const PeSectionInfo*> order;
+    for (const auto& s : kimg.sections) {
+        if (!s.executable() || !s.readable() || s.vsize == 0 || s.vsize > 64u * 1024u * 1024u) continue;
+        order.push_back(&s);
+    }
+    std::sort(order.begin(), order.end(), [](const PeSectionInfo* a, const PeSectionInfo* b) {
+        bool at = (_stricmp(a->name, ".text") == 0), bt = (_stricmp(b->name, ".text") == 0);
+        if (at != bt) return at > bt;
+        return a->rva < b->rva;
+    });
+
+    for (const PeSectionInfo* s : order) {
+        Log("[.]     扫描 ntoskrnl 段 %s (0x%X 字节) 以定位 PTE 基址...", s->name, s->vsize);
+        std::vector<BYTE> buf(s->vsize);
+        try { drv.read_va(kernelBase + s->rva, buf.data(), buf.size()); }
+        catch (const std::exception& e) { Log("    [!] 读取 ntoskrnl 段 %s 失败: %s", s->name, e.what()); continue; }
+        ScanCodeBufferForPteBaseRefs(s->rva, buf.data(), buf.size(), kimg, tally);
+        if (pickCandidate(pteBase, pteMask)) return true;
     }
     return false;
+}
+
+// ---------------- 通过 PTE 临时放开只读页写保护 ----------------
+struct ThreadAffinityGuard {
+    bool       saved = false;
+    DWORD_PTR  oldMask = 0;
+    ThreadAffinityGuard() {
+        DWORD cpu = GetCurrentProcessorNumber();
+        if (cpu < sizeof(DWORD_PTR) * 8) {
+            DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1 << cpu);
+            if (prev != 0) { saved = true; oldMask = prev; }
+        }
+    }
+    ~ThreadAffinityGuard() {
+        if (saved) SetThreadAffinityMask(GetCurrentThread(), oldMask);
+    }
+};
+
+// 顺序访问 64MB（16384 个 4KB 页）以淘汰当前 CPU 的 4K TLB 项，
+// 防止 PTE 改成可写后仍命中旧的只读 TLB 项而触发内核只读写保护蓝屏。
+static void ThrashTlb4K()
+{
+    const SIZE_T kSize = 64ULL * 1024 * 1024;
+    void* mem = VirtualAlloc(NULL, kSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) { Log("[!] TLB 淘汰缓冲区申请失败，跳过 TLB 淘汰"); return; }
+    volatile BYTE* p = (volatile BYTE*)mem;
+    for (SIZE_T off = 0; off < kSize; off += 4096)
+        p[off] = (BYTE)(off >> 12);
+    volatile unsigned __int64 sink = 0;
+    for (SIZE_T off = 0; off < kSize; off += 4096)
+        sink += p[off];
+    (void)sink;
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
+
+// 向位于只读段（.rdata）的公钥写入新值：
+//   1. 找到 MmPteBase → 计算公钥所在页的 PTE 地址
+//   2. 置 PTE.RW=1，淘汰当前 CPU 的相关 TLB 项
+//   3. 通过 RTCore64 的 VA 写写入新公钥并读回校验
+//   4. 无论成功失败都把 PTE 恢复为只读
+static bool WriteKeyToReadOnlySection(rtcore::RTCore& drv, uint64_t keyVa,
+                                      const std::vector<BYTE>& newKey, const BYTE* origKey)
+{
+    if ((keyVa & 0xFFF) + 72 > 0x1000) {
+        Log("[-] 公钥跨越页边界（页内偏移 0x%llX），当前实现不支持", (unsigned long long)(keyVa & 0xFFF));
+        return false;
+    }
+    uint64_t kbase = 0;
+    static const char* kKernelNames[] = { "ntoskrnl.exe", "ntkrnlmp.exe", "ntkrnlpa.exe", "nt" };
+    for (auto* n : kKernelNames) { kbase = GetDriverBase(n); if (kbase) break; }
+    if (!kbase) { Log("[-] 未找到内核映像 ntoskrnl 基址，无法定位 PTE"); return false; }
+    Log("[.]     内核映像基址 VA: 0x%llX", (unsigned long long)kbase);
+
+    PeImageInfo kimg;
+    if (!ReadPeImageInfo(drv, kbase, kimg, false)) { Log("[-] 解析 ntoskrnl PE 头失败"); return false; }
+
+    uint64_t pteBase = 0, pteMask = 0;
+    if (!DiscoverPteBase(drv, kbase, kimg, pteBase, pteMask)) {
+        // 旧版内核没有 MmPteBase 变量，使用经典固定 PTE 基址
+        pteBase = 0xFFFFF68000000000ULL;
+        pteMask = 0x7FFFFFFFF8ULL;
+        Log("[!]     未通过特征定位到 PTE 基址变量，回退到经典固定 PTE 基址 0x%llX", (unsigned long long)pteBase);
+    }
+
+    uint64_t pteVa = pteBase + ((keyVa >> 9) & pteMask);
+    Log("[.]     公钥所在页 PTE VA: 0x%llX", (unsigned long long)pteVa);
+
+    uint64_t pte = 0;
+    try { drv.read_va(pteVa, &pte, 8); }
+    catch (const std::exception& e) { Log("[-] 读取 PTE 失败: %s", e.what()); return false; }
+    Log("[.]     原 PTE: 0x%016llX", (unsigned long long)pte);
+    if (!(pte & 1ULL)) { Log("[-] PTE 无效 (present=0)，中止写入以避免蓝屏"); return false; }
+    if (pte & (1ULL << 7)) { Log("[-] 目标页使用大页映射 (PS=1)，当前实现不支持"); return false; }
+    if (((pte >> 12) & 0xFFFFFFFFFFFULL) == 0) { Log("[-] PTE 的 PFN 为 0，中止写入"); return false; }
+
+    const uint32_t origLow = (uint32_t)(pte & 0xFFFFFFFFULL);
+    bool modifiedPte = false;
+    if ((origLow & 2u) == 0) {
+        const uint32_t newLow = origLow | 2u;
+        try {
+            drv.write_u32(pteVa, newLow);
+            uint32_t chk = drv.read_u32(pteVa);
+            if (chk != newLow) { Log("[-] 修改 PTE 后校验失败 (0x%08X != 0x%08X)", chk, newLow); return false; }
+        } catch (const std::exception& e) { Log("[-] 修改 PTE 失败: %s", e.what()); return false; }
+        modifiedPte = true;
+        Log("[+]     PTE 已临时标记为可写 (RW=1)");
+    } else {
+        Log("[.]     PTE 本身已可写，无需修改");
+    }
+
+    bool ok = false;
+    {
+        // 绑定当前 CPU：TLB 淘汰和随后的写入必须在同一个 CPU 上执行
+        ThreadAffinityGuard pin;
+        ThrashTlb4K();
+        try {
+            for (size_t i = 0; i < newKey.size(); i += 4) {
+                uint32_t v = 0; memcpy(&v, newKey.data() + i, 4);
+                drv.write_u32(keyVa + i, v);
+            }
+            BYTE chk[72] = { 0 };
+            drv.read_va(keyVa, chk, 72);
+            if (memcmp(chk, newKey.data(), 72) == 0) ok = true;
+            else Log("[-] 写入后读回校验不一致");
+        } catch (const std::exception& e) {
+            Log("[-] 写入只读页失败: %s", e.what());
+        }
+        if (!ok) {
+            // 写失败时尽量把原公钥写回去
+            try {
+                for (size_t i = 0; i < 72; i += 4) {
+                    uint32_t v = 0; memcpy(&v, origKey + i, 4);
+                    drv.write_u32(keyVa + i, v);
+                }
+            } catch (...) {}
+        }
+    }
+
+    if (modifiedPte) {
+        try {
+            drv.write_u32(pteVa, origLow);
+            uint32_t chk = drv.read_u32(pteVa);
+            if (chk != origLow) Log("[!] 还原 PTE 校验不一致: 0x%08X != 0x%08X", chk, origLow);
+            else Log("[+]     PTE 已恢复为只读");
+        } catch (const std::exception& e) {
+            Log("[!] 还原 PTE 失败: %s", e.what());
+        }
+    }
+    return ok;
 }
 
 // ---------------- 驱动服务：检查 / 创建 / 启动 ----------------
@@ -564,12 +876,6 @@ static std::string GetInstallDir()
     return "C:\\Program Files\\Sandboxie-Plus";
 }
 
-// 检查 .data 段是否可写（从内存中的 PE 头读 Characteristics）
-static bool IsSectionWritable(DWORD characteristics)
-{
-    return (characteristics & IMAGE_SCN_MEM_WRITE) != 0;
-}
-
 // ---------------- 一键流程 ----------------
 // RAII：RunFlow 任何路径退出（包括提前 return）都停止并删除 RTCore64 服务。
 // 需在 drv 之前声明，保证析构顺序为 drv（关句柄）→ guard（停服务）。
@@ -615,30 +921,18 @@ void RunFlow(const std::string& name, const std::string& level, long long days)
     uint64_t baseVa = GetDriverBase("SbieDrv.sys");
     if (!baseVa) { Log("[-] 5/8 未找到 SbieDrv.sys，补丁跳过"); return; }
     Log("[+] 5/8 SbieDrv.sys 基址 VA: 0x%llX", (unsigned long long)baseVa);
-    uint64_t dataVa = 0, dataSize = 0;
-    DWORD dataChars = 0;
-    bool dataFound = GetSectionRange(drv, baseVa, ".data", dataVa, dataSize, dataChars);
-    if (dataFound) {
-        Log("[+]     .data 段 VA=0x%llX 大小=0x%llX 属性=0x%08X", (unsigned long long)dataVa, (unsigned long long)dataSize, dataChars);
-        if (!IsSectionWritable(dataChars)) {
-            Log("[-] 5/8 .data 段没有 IMAGE_SCN_MEM_WRITE 标志，内核写入会导致 BSOD，跳过补丁");
-            return;
-        }
-        Log("[+]     .data 段已确认可写");
-    }
+    PeImageInfo img;
+    if (!ReadPeImageInfo(drv, baseVa, img, true)) { Log("[-] 5/8 解析驱动 PE 头失败，补丁跳过"); return; }
     uint64_t keyVa = 0;
-    bool keyFound = false;
-    if (dataFound) {
-        keyFound = ScanSectionForSig(drv, dataVa, dataSize, keyVa);
+    PeSectionInfo keySec;
+    if (!FindPublicKeyInImage(drv, baseVa, img, keyVa, keySec)) {
+        Log("[-] 5/8 驱动映像中未找到 ECS1 公钥");
+        return;
     }
-    if (!keyFound) {
-        Log("[.]     在 .data 中未找到 ECS1 或 .data 不可用，扫描所有可写段...");
-        keyFound = ScanAllWritableSections(drv, baseVa, keyVa);
-    }
-    if (!keyFound) { Log("[-] 5/8 驱动映像中未找到 ECS1 公钥"); return; }
     Log("[+]     公钥 VA=0x%llX", (unsigned long long)keyVa);
 
     // 6) 备份 + 写入 + 读回校验
+    if (pub.size() != 72) { Log("[-] 6/8 导出的公钥长度异常 (%zu)", pub.size()); return; }
     BYTE orig[72] = { 0 };
     try { drv.read_va(keyVa, orig, 72); }
     catch (const std::exception& e) { Log("[-] 6/8 读取原公钥失败: %s", e.what()); return; }
@@ -649,22 +943,36 @@ void RunFlow(const std::string& name, const std::string& level, long long days)
         Log("[.] 6/8 备份文件已存在，跳过覆盖");
     }
 
-    // .data 段已确认可写，直接 4 字节写入（不使用 PTE 操作）
-    try {
-        for (size_t i = 0; i < 72; i += 4) {
-            uint32_t v;
-            memcpy(&v, pub.data() + i, 4);
-            drv.write_u32(keyVa + i, v);
+    bool keyPatched = false;
+    if (keySec.writable()) {
+        // 旧版驱动公钥在可写的 .data 段，直接 4 字节写入
+        Log("[.]     公钥位于可写段 %s，直接写入", keySec.name);
+        try {
+            for (size_t i = 0; i < 72; i += 4) {
+                uint32_t v;
+                memcpy(&v, pub.data() + i, 4);
+                drv.write_u32(keyVa + i, v);
+            }
+            BYTE chk[72] = { 0 };
+            drv.read_va(keyVa, chk, 72);
+            if (memcmp(chk, pub.data(), 72) == 0) keyPatched = true;
+            else {
+                Log("[-] 6/8 读回校验失败，自动还原...");
+                for (size_t i = 0; i < 72; i += 4) {
+                    uint32_t v; memcpy(&v, orig + i, 4);
+                    try { drv.write_u32(keyVa + i, v); } catch (...) {}
+                }
+            }
+        } catch (const std::exception& e) {
+            Log("[-] 6/8 写入失败: %s", e.what());
         }
+    } else {
+        // 1.18.7+ 驱动把 KphpTrustedPublicKey 改为 const，MSVC 将其放进只读的 .rdata。
+        // 直接写会触发内核只读保护蓝屏，改为临时放开该页 PTE 的写保护。
+        Log("[.]     公钥位于只读段 %s，通过 PTE 临时放开写保护后写入", keySec.name);
+        keyPatched = WriteKeyToReadOnlySection(drv, keyVa, pub, orig);
     }
-    catch (const std::exception& e) { Log("[-] 6/8 写入失败: %s", e.what()); return; }
-    BYTE chk[72] = { 0 };
-    try { drv.read_va(keyVa, chk, 72); } catch (...) {}
-    if (memcmp(chk, pub.data(), 72) != 0) {
-        Log("[-] 6/8 读回校验失败，自动还原...");
-        for (size_t i = 0; i < 72; i += 4) { uint32_t v; memcpy(&v, orig + i, 4); try { drv.write_u32(keyVa + i, v); } catch (...) {} }
-        return;
-    }
+    if (!keyPatched) { Log("[-] 6/8 写入公钥失败，补丁未生效"); return; }
     Log("[+] 6/8 新公钥已写入并读回校验通过");
 
     // 7) 重签 exe
